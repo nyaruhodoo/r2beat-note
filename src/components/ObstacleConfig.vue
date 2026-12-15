@@ -128,7 +128,7 @@
                 <span>额外延迟修正(秒)</span>
                 <el-tooltip
                   raw-content
-                  content="因为各种原因需要采用该配置来对齐1.0编辑器的听感<br />你可以找一首你认为最准的谱子来调试<br />对大多数用户来说并不需要修改"
+                  content="Web 端已按当前输出设备的真实延迟自动校准，一般保持 0 即可<br />仅在仍觉得与 1.0 编辑器听感有微小差异时微调<br />正值 = 画面相对声音滞后（声音显得更提前），负值相反"
                   placement="top"
                   effect="dark"
                 >
@@ -142,7 +142,7 @@
             </template>
             <div class="flex items-center gap-1">
               <el-input-number
-                v-model="fixMusicDelaySafe"
+                v-model="audioClockOffsetSafe"
                 :min="-1"
                 :max="1"
                 :step="0.01"
@@ -153,7 +153,7 @@
               <el-button
                 :icon="Refresh"
                 size="small"
-                @click="resetField('fixMusicDelay')"
+                @click="resetField('audioClockOffset')"
                 title="重置为默认值"
               />
             </div>
@@ -410,7 +410,7 @@ const activeRowIndexFromBottomSafe = createSafeNumericComputed(
 const scrollbarWidthSafe = createSafeNumericComputed('scrollbarWidth', 0, 50, 10)
 const minorTickLengthSafe = createSafeNumericComputed('minorTickLength', 0, 50, 5)
 const stepCoordSafe = createSafeNumericComputed('stepCoord', 0.1, 100, 1)
-const fixMusicDelaySafe = createSafeNumericComputed('fixMusicDelay', -1, 1, 0)
+const audioClockOffsetSafe = createSafeNumericComputed('audioClockOffset', -1, 1, 0)
 
 // 工厂函数：创建支持 8位Hex (#RRGGBBAA) 绑定的 Color Computed
 const createColorComputed = (key: keyof typeof store) => {

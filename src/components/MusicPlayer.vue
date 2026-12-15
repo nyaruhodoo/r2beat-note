@@ -1,7 +1,4 @@
 <template>
-  <!-- 隐藏的 audio 元素 -->
-  <audio ref="audioRef" preload="auto" class="hidden"></audio>
-
   <!-- 音频播放器面板 -->
   <div
     class="relative flex flex-col gap-3 rounded-xl border border-slate-200/60 bg-linear-to-b from-slate-50 to-slate-100/50 p-3.5"
@@ -168,7 +165,7 @@
 
     <!-- 速率与节拍控制区域 -->
     <div class="flex flex-col gap-2 border-t border-slate-200/50 pt-2">
-      <!-- 1. Tempo: 变速不变调 -->
+      <!-- 1. Tempo: 重采样变速（音高随速率变化） -->
       <div class="flex items-center justify-between">
         <span class="text-xs font-medium text-slate-500">节拍 (Tempo)</span>
         <div class="flex items-center gap-1.5">
@@ -185,7 +182,7 @@
         </div>
       </div>
 
-      <!-- 2. Rate: 变速又变调 -->
+      <!-- 2. Rate: 与 Tempo 相乘，同样为重采样变速 -->
       <div class="flex items-center justify-between">
         <span class="text-xs font-medium text-slate-500">速率 (Rate)</span>
         <div class="flex items-center gap-1.5">
@@ -245,7 +242,6 @@ import { useAppStore, type BpmItem } from '@/store/store.ts'
 import { emitter } from '@/utils/eventBus.ts'
 import { formatTime, getDecimalPlaces } from '@/utils/utils.ts'
 
-import AudioWorker from '../audio-worker.ts?worker'
 import TrackManagerPopover from './TrackManagerPopover.vue'
 
 // 使用 VueUse 的 useMediaQuery 检测触屏设备
@@ -253,9 +249,6 @@ const isTouchDevice = useMediaQuery('(pointer: coarse)')
 
 const { currentSong, currentSongInfo } = useAppStore()
 const globalConfigStore = useGlobalConfigStore()
-
-// --- Vite 标准语法初始化 Web Worker ---
-const audioWorker = new AudioWorker()
 
 // 音频处理 Loading 状态
 const isAudioLoading = ref(false)
@@ -288,10 +281,21 @@ const delayFrames = computed<number>(() => {
 
 const delaySeconds = computed(() => delayFrames.value / 60)
 
-// --- 音频核心 DOM & 内部逻辑变量 ---
-const audioRef = ref<HTMLAudioElement | null>(null)
+// --- 音频核心（Web Audio 直接调度：无 <audio>、无 MediaElementSource、无 Worker 中间层） ---
 const isLoaded = ref(false)
 const isDragging = ref(false)
+
+/** 调度提前量：start() 必须排在 ctx 时间轴未来，避免错过时刻被"立即播放"引入随机延迟 */
+const SCHEDULE_LEAD = 0.03
+
+interface ClockAnchor {
+  /** 锚点生效的 ctx 渲染时间（秒） */
+  from: number
+  /** from 时刻对应的音频时间轴位置（秒，0 = 含 DELAY 静音的音轨起点） */
+  pos: number
+  /** 播放速率（重采样倍率） */
+  rate: number
+}
 
 const playbackRate = ref(1.0)
 const pitchRate = ref(1.0)
@@ -308,12 +312,6 @@ const playbackRateSafe = computed<number>({
   set: (val: number | undefined) => {
     if (val !== undefined && val !== null && !Number.isNaN(val)) {
       playbackRate.value = sanitizeRate(val)
-      applyPitchAndRateConfig()
-
-      if (currentSongInfo.isPlaying && audioCtx) {
-        startOffset = currentSongInfo.currentTime
-        startTimestamp = audioCtx.currentTime
-      }
     }
   },
 })
@@ -323,18 +321,12 @@ const pitchRateSafe = computed<number>({
   set: (val: number | undefined) => {
     if (val !== undefined && val !== null && !Number.isNaN(val)) {
       pitchRate.value = sanitizeRate(val)
-      applyPitchAndRateConfig()
-
-      if (currentSongInfo.isPlaying && audioCtx) {
-        startOffset = currentSongInfo.currentTime
-        startTimestamp = audioCtx.currentTime
-      }
     }
   },
 })
 
 /**
- * 复合速率
+ * 复合速率（两路速率相乘，均为重采样变速）
  */
 const combinedRate = computed(() => {
   return playbackRate.value * pitchRate.value
@@ -342,34 +334,162 @@ const combinedRate = computed(() => {
 const isAudioReady = ref(false)
 
 let audioCtx: AudioContext | null = null
-let mediaElementSource: MediaElementAudioSourceNode | null = null
-let splitterNode: ChannelSplitterNode | null = null
-let mergerNode: ChannelMergerNode | null = null
-let trackGainNodes: GainNode[] = []
 let masterGainNode: GainNode | null = null
+let trackGainNodes: GainNode[] = []
+/** 所有音轨解码后的原始 PCM（decodeAudioData 已统一到 ctx 采样率，直接可播，无需再编码 WAV） */
+let trackBuffers: AudioBuffer[] = []
+let maxTrackDuration = 0
+/** 当前正在播放/排程中的 BufferSource */
+let activeSources: AudioBufferSourceNode[] = []
+/** 时钟锚点：渲染时间 → 音频时间轴位置的仿射映射 */
+let clockAnchor: ClockAnchor | null = null
 let animationFrameId: number | null = null
 
-let startTimestamp = 0
-let startOffset = 0
-
-const pause = () => {
-  if (audioRef.value) {
-    audioRef.value.pause()
-  }
-  currentSongInfo.isPlaying = false
-  if (animationFrameId) cancelAnimationFrame(animationFrameId)
+const clampPosition = (pos: number): number => {
+  const duration = currentSongInfo.duration || 0
+  return Math.max(0, Math.min(pos, duration))
 }
 
-const resetPlayback = () => {
-  pause()
-  currentSongInfo.currentTime = 0
-  if (audioRef.value) {
-    audioRef.value.currentTime = 0
-  }
+const ensureAudioContext = (): AudioContext => {
+  if (audioCtx) return audioCtx
+  const Ctor = window.AudioContext || (window as any).webkitAudioContext
+  // interactive：让浏览器使用尽可能小的输出缓冲
+  audioCtx = new Ctor({ latencyHint: 'interactive' }) as AudioContext
+  masterGainNode = audioCtx.createGain()
+  masterGainNode.gain.value = globalConfigStore.musicVolume
+  masterGainNode.connect(audioCtx.destination)
+  return audioCtx
+}
+
+/** 渲染时刻 → 人耳听到之间估计的固有延迟（秒）：baseLatency + outputLatency，随设备/蓝牙动态更新 */
+const getOutputLatency = (): number => {
+  const ctx = audioCtx
+  if (!ctx) return 0
+  const base = Number.isFinite(ctx.baseLatency) ? ctx.baseLatency : 0
+  const output = Number.isFinite((ctx as any).outputLatency) ? (ctx as any).outputLatency : 0
+  const total = base + output
+  if (total > 0) return total
+  // 兜底：部分环境不报 outputLatency，用 getOutputTimestamp 反推
+  try {
+    const ts = (ctx as any).getOutputTimestamp?.()
+    if (ts && ts.contextTime > 0 && ts.performanceTime > 0) {
+      const elapsed = (performance.now() - ts.performanceTime) / 1000
+      const lat = ctx.currentTime - (ts.contextTime + elapsed)
+      if (lat > 0 && lat < 1) return lat
+    }
+  } catch {}
+  return 0
+}
+
+/** 人工微调偏移（秒，正值 = 画面相对声音滞后）。只作用于时钟，不污染音频数据 */
+const getClockOffset = (): number => Number(globalConfigStore.audioClockOffset) || 0
+
+/** 当前渲染/听到位置在音频时间轴上的原始值（未按 duration 截断） */
+const getRawDisplayPosition = (): number => {
+  if (!audioCtx || !clockAnchor) return currentSongInfo.currentTime ?? 0
+  const audibleCtxTime = audioCtx.currentTime - getOutputLatency() - getClockOffset()
+  return clockAnchor.pos + Math.max(0, audibleCtxTime - clockAnchor.from) * clockAnchor.rate
+}
+
+/** 当前"耳朵听到的位置"（音频时间轴秒）。全部显示/seek/结束判断都以它为准 */
+const getDisplayPosition = (): number => clampPosition(getRawDisplayPosition())
+
+const disposeTrackGraph = () => {
+  trackGainNodes.forEach((gain) => {
+    try {
+      gain.disconnect()
+    } catch {}
+  })
+  trackGainNodes = []
+}
+
+/** 停止当前所有 BufferSource；传入 when 时在指定 ctx 时刻精确停（用于变速/重锚的无缝切换） */
+const stopAllSources = (when?: number) => {
+  if (!audioCtx || activeSources.length === 0) return
+  activeSources.forEach((source) => {
+    source.onended = () => {
+      try {
+        source.disconnect()
+      } catch {}
+    }
+    try {
+      if (when !== undefined) source.stop(when)
+      else source.stop()
+    } catch {
+      try {
+        source.disconnect()
+      } catch {}
+    }
+  })
+  activeSources = []
+}
+
+/**
+ * 按音频时间轴位置 fromPos 与速率 rate，在 ctx 时刻 when 开始播放全部音轨。
+ * DELAY 前导静音不再写进音频数据，而是在排程时用轨道 offset 表达，保证音频时间轴 = 原曲时间轴。
+ */
+const scheduleTrackSources = (fromPos: number, rate: number, when: number) => {
+  const ctx = audioCtx
+  if (!ctx) return
+  const delaySec = delaySeconds.value
+  trackBuffers.forEach((buffer, index) => {
+    const gain = trackGainNodes[index]
+    if (!gain) return
+    const source = ctx.createBufferSource()
+    source.buffer = buffer
+    source.playbackRate.value = rate
+    source.connect(gain)
+    if (fromPos < delaySec) {
+      // 仍处于前导静音区：等 (delaySec - fromPos)/rate 秒后从音轨 0 处开始
+      source.start(when + (delaySec - fromPos) / rate, 0)
+    } else {
+      const offset = fromPos - delaySec
+      if (offset >= buffer.duration) {
+        try {
+          source.disconnect()
+        } catch {}
+        return
+      }
+      source.start(when, offset)
+    }
+    activeSources.push(source)
+  })
+}
+
+/** 从 position 起按 rate 播放，并把时钟锚点钉在同一个采样时刻上 */
+const startPlaybackAt = (position: number, rate: number) => {
+  const ctx = ensureAudioContext()
+  const safeRate = Math.min(Math.max(rate, 0.0625), 16)
+  const duration = currentSongInfo.duration || 0
+  let pos = clampPosition(position)
+  if (duration > 0 && pos >= duration - 0.001) pos = 0
+  const when = ctx.currentTime + SCHEDULE_LEAD
+  stopAllSources(when)
+  clockAnchor = { from: when, pos, rate: safeRate }
+  scheduleTrackSources(pos, safeRate, when)
+}
+
+const pause = () => {
+  const pos = clampPosition(getDisplayPosition())
+  stopAllSources()
+  clockAnchor = null
   if (animationFrameId) {
     cancelAnimationFrame(animationFrameId)
     animationFrameId = null
   }
+  currentSongInfo.isPlaying = false
+  currentSongInfo.currentTime = pos
+}
+
+const resetPlayback = () => {
+  stopAllSources()
+  clockAnchor = null
+  if (animationFrameId) {
+    cancelAnimationFrame(animationFrameId)
+    animationFrameId = null
+  }
+  currentSongInfo.isPlaying = false
+  currentSongInfo.currentTime = 0
 }
 
 watch(
@@ -517,61 +637,15 @@ const vFocus = {
 
 const lastVolume = ref(1.0)
 
-// 重构音频 Graph 节点
+// 重构音频 Graph 节点：每轨 BufferSource → 独立 Gain → masterGain → destination
 const setupAudioNodes = (totalTracks: number) => {
-  if (!audioCtx || !audioRef.value) return
-
-  if (mediaElementSource) {
-    try {
-      mediaElementSource.disconnect()
-    } catch {}
-  }
-  if (splitterNode) {
-    try {
-      splitterNode.disconnect()
-    } catch {}
-  }
-  trackGainNodes.forEach((g) => {
-    try {
-      g.disconnect()
-    } catch {}
-  })
-  trackGainNodes = []
-  if (mergerNode) {
-    try {
-      mergerNode.disconnect()
-    } catch {}
-  }
-  if (masterGainNode) {
-    try {
-      masterGainNode.disconnect()
-    } catch {}
-  }
-
-  masterGainNode = audioCtx.createGain()
-  masterGainNode.gain.value = globalConfigStore.musicVolume
-  masterGainNode.connect(audioCtx.destination)
-
-  if (!mediaElementSource) {
-    mediaElementSource = audioCtx.createMediaElementSource(audioRef.value)
-  }
-
-  splitterNode = audioCtx.createChannelSplitter(totalTracks)
-  mediaElementSource.connect(splitterNode)
-
-  mergerNode = audioCtx.createChannelMerger(2)
-
+  const ctx = ensureAudioContext()
+  disposeTrackGraph()
   for (let i = 0; i < totalTracks; i++) {
-    const trackGain = audioCtx.createGain()
-
-    splitterNode.connect(trackGain, i, 0)
-    trackGain.connect(mergerNode, 0, 0)
-    trackGain.connect(mergerNode, 0, 1)
-
+    const trackGain = ctx.createGain()
+    trackGain.connect(masterGainNode!)
     trackGainNodes.push(trackGain)
   }
-
-  mergerNode.connect(masterGainNode)
   updateTrackGains()
 }
 
@@ -595,132 +669,59 @@ watch(
   { deep: true },
 )
 
-// 监听 Worker 后台计算完成消息
-audioWorker.onmessage = (e: MessageEvent) => {
-  const { taskId, wavBuffer, duration: calcDuration, error } = e.data
-
-  if (taskId !== currentTaskId) return
-
-  if (error) {
-    console.error('Worker 合成错误:', error)
-    isAudioLoading.value = false
-    isLoaded.value = false
-    return
-  }
-
-  const blob = new Blob([wavBuffer], { type: 'audio/wav' })
-  if (currentSongInfo.musicObjectUrl) {
-    URL.revokeObjectURL(currentSongInfo.musicObjectUrl)
-  }
-  currentSongInfo.musicObjectUrl = URL.createObjectURL(blob)
-
-  const totalTracks = (currentSong?.backingTracks?.length || 0) + 1
-  setupAudioNodes(totalTracks)
-
-  isAudioReady.value = false
-  if (audioRef.value) {
-    const el = audioRef.value
-    el.onloadedmetadata = null
-    applyPitchAndRateConfig()
-    el.src = currentSongInfo.musicObjectUrl
-
-    el.onloadedmetadata = () => {
-      currentSongInfo.duration = el.duration
-      isAudioReady.value = true
-      if (!isFinite(currentSongInfo.duration) || currentSongInfo.duration <= 0) {
-        currentSongInfo.duration = calcDuration
-      }
-      isAudioLoading.value = false
-    }
-
-    el.onended = () => {
-      currentSongInfo.isPlaying = false
-      currentSongInfo.currentTime = currentSongInfo.duration
-
-      if (animationFrameId) cancelAnimationFrame(animationFrameId)
-    }
-  }
-
-  resetPlayback()
-  isLoaded.value = true
-}
-
-audioWorker.onerror = (err) => {
-  console.error('Audio Worker 出现异常:', err)
-  isAudioLoading.value = false
-}
-
-// 核心：使用 Worker 异步合成音频
-const buildAndApplyMultiChannelAudio = async () => {
+// 核心：解码全部音轨（decodeAudioData 直接得到 ctx 采样率 PCM，无需 Worker / WAV / Blob）
+const rebuildAudio = async () => {
   resetPlayback()
 
   const mainFile = currentSong?.audioFile
   const backingFiles = currentSong?.backingTracks || []
 
   if (!mainFile) {
+    trackBuffers = []
+    maxTrackDuration = 0
+    disposeTrackGraph()
+    currentSongInfo.duration = 0
     isLoaded.value = false
+    isAudioReady.value = false
+    isAudioLoading.value = false
     return
   }
 
   const taskId = ++currentTaskId
   isAudioLoading.value = true
+  isAudioReady.value = false
 
   try {
-    if (!audioCtx) {
-      audioCtx = new (window.AudioContext || (window as any).webkitAudioContext)()
-    }
-
+    const ctx = ensureAudioContext()
     const filesToDecode = [mainFile, ...backingFiles]
     const decodedBuffers: AudioBuffer[] = await Promise.all(
       filesToDecode.map(async (file) => {
         const arrayBuffer = await file.arrayBuffer()
-        return await audioCtx!.decodeAudioData(arrayBuffer)
+        return await ctx.decodeAudioData(arrayBuffer)
       }),
     )
 
     if (taskId !== currentTaskId) return
 
-    const transferables: Transferable[] = []
-    const trackPayloads = decodedBuffers.map((buf) => {
-      const channels: Float32Array[] = []
-      for (let i = 0; i < buf.numberOfChannels; i++) {
-        const copy = new Float32Array(buf.getChannelData(i))
-        channels.push(copy)
-        transferables.push(copy.buffer)
-      }
-      return {
-        channels,
-        length: buf.length,
-        sampleRate: buf.sampleRate,
-      }
-    })
-
-    audioWorker.postMessage(
-      {
-        taskId,
-        tracks: trackPayloads,
-        targetSampleRate: audioCtx.sampleRate,
-        delayFrames: delayFrames.value,
-        fixMusicDelay: Number(globalConfigStore.fixMusicDelay) || 0,
-      },
-      transferables,
-    )
+    trackBuffers = decodedBuffers
+    maxTrackDuration = decodedBuffers.reduce((max, buf) => Math.max(max, buf.duration), 0)
+    currentSongInfo.duration = delaySeconds.value + maxTrackDuration
+    setupAudioNodes(decodedBuffers.length)
+    isAudioReady.value = true
+    isAudioLoading.value = false
+    isLoaded.value = true
   } catch (err) {
     console.error('多音轨音频解码失败:', err)
     if (taskId === currentTaskId) {
       isAudioLoading.value = false
+      isAudioReady.value = false
       isLoaded.value = false
     }
   }
 }
 
 watch(
-  [
-    () => currentSong?.audioFile,
-    () => currentSong?.backingTracks?.length,
-    () => globalConfigStore.fixMusicDelay,
-    delayFrames,
-  ],
+  [() => currentSong?.audioFile, () => currentSong?.backingTracks?.length],
   () => {
     const backingLen = currentSong?.backingTracks?.length || 0
     while (backingVolumes.value.length < backingLen) {
@@ -730,64 +731,55 @@ watch(
       backingVolumes.value = backingVolumes.value.slice(0, backingLen)
     }
 
-    buildAndApplyMultiChannelAudio()
+    rebuildAudio()
   },
   { immediate: true },
 )
 
-const applyPitchAndRateConfig = () => {
-  if (!audioRef.value) return
-  const el = audioRef.value
+// DELAY 变化只改坐标轴映射，不需要重新解码：刷新时长，播放中则按"内容位置不变"重锚
+watch(delayFrames, (newDelay, oldDelay) => {
+  if (!isAudioReady.value) return
+  currentSongInfo.duration = newDelay / 60 + maxTrackDuration
+  if (currentSongInfo.isPlaying) {
+    const contentPos = Math.max(0, getRawDisplayPosition() - oldDelay / 60)
+    startPlaybackAt(contentPos + newDelay / 60, combinedRate.value)
+  } else {
+    currentSongInfo.currentTime = clampPosition(currentSongInfo.currentTime)
+  }
+})
 
-  const isDefaultPitch = Math.abs(pitchRate.value - 1.0) < 0.001
-  el.preservesPitch = isDefaultPitch
-  ;(el as any).webkitPreservesPitch = isDefaultPitch
-
-  const safeCombinedRate = Math.min(Math.max(combinedRate.value, 0.0625), 16.0)
-  el.playbackRate = safeCombinedRate
-}
+let playRequestToken = 0
 
 const playAt = async (offset: number) => {
-  if (!audioRef.value || !audioCtx || isAudioLoading.value) return
+  if (!isLoaded.value || !isAudioReady.value || isAudioLoading.value) return
 
-  if (audioCtx.state === 'suspended') {
+  const token = ++playRequestToken
+  const ctx = ensureAudioContext()
+
+  if (ctx.state === 'suspended') {
     try {
-      await audioCtx.resume()
+      await ctx.resume()
     } catch (e) {
       console.warn('AudioContext 恢复失败', e)
     }
+    if (token !== playRequestToken) return
   }
 
-  if (offset >= currentSongInfo.duration - 0.01) {
-    offset = 0
-  }
-
-  audioRef.value.currentTime = offset
-  applyPitchAndRateConfig()
-
-  startTimestamp = audioCtx.currentTime
-  startOffset = offset
-
-  const playPromise = audioRef.value.play()
-  if (playPromise !== undefined) {
-    playPromise.catch((e) => {
-      console.warn('播放被阻止:', e)
-      currentSongInfo.isPlaying = false
-    })
-  }
-
+  startPlaybackAt(offset, combinedRate.value)
   currentSongInfo.isPlaying = true
   updateProgress()
 }
 
 const togglePlay = () => {
-  if (!isLoaded.value || !audioRef.value || !isAudioReady.value || isAudioLoading.value) return
+  if (!isLoaded.value || !isAudioReady.value || isAudioLoading.value) return
   if (currentSongInfo.isPlaying) {
+    playRequestToken++
     pause()
   } else {
-    const el = audioRef.value
-    const isAtEnd = el.currentTime >= currentSongInfo.duration - 0.05
-    const startPos = isAtEnd ? 0 : el.currentTime
+    const startPos =
+      currentSongInfo.currentTime >= currentSongInfo.duration - 0.05
+        ? 0
+        : currentSongInfo.currentTime
     playAt(startPos)
   }
 }
@@ -836,19 +828,29 @@ emitter.on('decrease-speed', handleDecreaseSpeed)
 emitter.on('increase-speed', handleIncreaseSpeed)
 emitter.on('reset-speed', handleResetSpeed)
 
+const finishPlayback = () => {
+  stopAllSources()
+  clockAnchor = null
+  if (animationFrameId) {
+    cancelAnimationFrame(animationFrameId)
+    animationFrameId = null
+  }
+  currentSongInfo.isPlaying = false
+  currentSongInfo.currentTime = currentSongInfo.duration
+}
+
 const updateProgress = () => {
   if (!currentSongInfo.isPlaying || !audioCtx) return
 
+  const pos = getDisplayPosition()
   if (!isDragging.value) {
-    const elapsed = (audioCtx.currentTime - startTimestamp) * combinedRate.value
-    currentSongInfo.currentTime = Math.min(startOffset + elapsed, currentSongInfo.duration)
+    currentSongInfo.currentTime = pos
   }
 
-  if (currentSongInfo.currentTime < currentSongInfo.duration) {
+  if (pos < currentSongInfo.duration - 1e-4) {
     animationFrameId = requestAnimationFrame(updateProgress)
   } else {
-    currentSongInfo.isPlaying = false
-    currentSongInfo.currentTime = currentSongInfo.duration
+    finishPlayback()
   }
 }
 
@@ -877,13 +879,13 @@ const handleSliderInput = () => {
 
 const handleSeek = (val: number) => {
   if (isAudioLoading.value) return
-  currentSongInfo.currentTime = val
-  if (audioRef.value) {
-    audioRef.value.currentTime = val
-  }
-  if (currentSongInfo.isPlaying && audioCtx) {
-    startOffset = val
-    startTimestamp = audioCtx.currentTime
+  const target = clampPosition(val)
+  if (currentSongInfo.isPlaying) {
+    // 播放中跳转：立刻按新位置重排程（时钟与音频同一采样点重新锚定）
+    startPlaybackAt(target, combinedRate.value)
+  } else {
+    clockAnchor = null
+    currentSongInfo.currentTime = target
   }
   isDragging.value = false
 }
@@ -953,11 +955,14 @@ const seekTo = (target: number | string, type: 'time' | 'frame' | 'coord') => {
   }
 }
 
+// 速率变化：按 coord 刻度取整后以新速率无缝重排程（时钟与音频一起重锚）
 watch(combinedRate, () => {
+  if (!isLoaded.value || !isAudioReady.value) return
   seekTo(calculatedCoord.value.rounded, 'coord')
 })
 
 onUnmounted(() => {
+  playRequestToken++
   pause()
   emitter.off('seekTo', handleSeekToEvent)
   emitter.off('toggle-play', togglePlay)
@@ -968,12 +973,16 @@ onUnmounted(() => {
   emitter.off('increase-speed', handleIncreaseSpeed)
   emitter.off('reset-speed', handleResetSpeed)
 
-  audioWorker.terminate()
-  if (currentSongInfo.musicObjectUrl) URL.revokeObjectURL(currentSongInfo.musicObjectUrl)
-  if (mediaElementSource) {
-    mediaElementSource.disconnect()
-    mediaElementSource = null
+  disposeTrackGraph()
+  if (masterGainNode) {
+    try {
+      masterGainNode.disconnect()
+    } catch {}
+    masterGainNode = null
   }
-  audioCtx?.close()
+  try {
+    audioCtx?.close()
+  } catch {}
+  audioCtx = null
 })
 </script>

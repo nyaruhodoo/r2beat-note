@@ -43,8 +43,12 @@ export interface GlobalConfig {
   // ===== 音频配置 =====
   /** 音乐总音量 (0-1) */
   musicVolume: number
-  /** 人工修正歌曲延迟 (秒) */
-  fixMusicDelay: number
+  /**
+   * 时钟微调偏移 (秒)：正值 = 画面相对声音滞后（声音显得更提前）。
+   * 正常保持 0 即可——固有输出延迟已由 Web Audio API（baseLatency/outputLatency）实时补偿；
+   * 仅在 API 上报不准、仍有残余听感差时手动微调。只作用于时钟，不改变音频数据与坐标映射。
+   */
+  audioClockOffset: number
 
   // ===== 随机障碍物生成配置 =====
   /** 允许的随机障碍物类型列表 */
@@ -105,7 +109,7 @@ export const defaultGlobalConfig: GlobalConfig = {
 
   // ===== 音频配置 =====
   musicVolume: 1,
-  fixMusicDelay: 0.07,
+  audioClockOffset: 0,
 
   // ===== 随机障碍物生成配置 =====
   randomType: [16, 17, 18, 19, 20, 21, 22, 23, 26, 27],
@@ -142,6 +146,8 @@ export const useGlobalConfigStore = defineStore('globalConfig', {
       serialize: JSON.stringify,
       deserialize: (val) => {
         const parsed = JSON.parse(val)
+        // 旧版的 fixMusicDelay（WAV 头部裁剪校准）已废弃：延迟改为按输出设备实时补偿，丢弃历史残留值
+        delete parsed.fixMusicDelay
         // 使用默认值作为底图，再叠加上从 localStorage 解析出来的旧数据
         return {
           ...defaultGlobalConfig,
